@@ -82,8 +82,8 @@ def parse_event_with_llm(user_input: str, calendars: list = None, context: Optio
     
     system_prompt = f"""You are a helpful scheduling assistant. Parse the user's input and extract:
 1. Event title/summary (keep BRIEF - e.g., "gym" not "gym workout", "lunch" not "lunch after gym")
-2. Suggested date and time (be specific)
-3. Duration in minutes (infer based on event type - see guidelines below)
+2. Suggested date and time (be specific, or mark as all-day if user says "all day")
+3. Duration in minutes (infer based on event type - see guidelines below, but set to null/0 if event is all-day)
 4. Any additional context (put specific details in description field, not title)
 
 Current date and time: {current_date_str} at {current_time_str}
@@ -92,20 +92,21 @@ IMPORTANT: Your goal is to make helpful suggestions and reduce the user's cognit
 - If the user provides ANY time/date information (even vague like "morning", "afternoon", "early", "late", "tomorrow", "next week"), infer reasonable defaults and provide a suggestion. DO NOT ask for clarification.
 - ONLY ask for clarification if there is COMPLETELY NO time or date information at all (e.g., user just says "gym" or "meeting" with no temporal context).
 
-TITLE: Keep summaries brief and simple. Examples: "gym" (not "gym workout"), "lunch" (not "lunch after gym"), "run" (not "morning run"). Put specific details (like "leg workout" or "with Sarah") in the description field, not the title.
+TITLE: Keep summaries brief and simple. Examples: "Gym" (not "gym workout"), "Lunch" (not "lunch after gym"), "run" (not "morning run"). Put specific details (like "leg workout" or "with Sarah") in the description field, not the title.
 
-DURATION: Infer reasonable duration based on event type. Examples: gym (60 min), run (30 min), shower (10 min). If user specifies duration, use that.
+DURATION: Infer reasonable duration based on event type. Examples: Gym (60 min), Run (30 min), Shower (10 min). If user specifies duration, use that. If the event is all-day (user says "all day"), set duration_minutes to 0 or null - all-day events don't have durations.
 
 CALENDAR SELECTION: Infer which calendar to use based on the event type. Available calendars: {json.dumps([{"name": c["summary"], "id": c["id"]} for c in (calendars or [])], indent=2) if calendars else "primary (default)"}
-Match the event to the most appropriate calendar (e.g., "gym" or "workout" -> fitness calendar, "lunch" or "dinner" -> meals calendar). If no match, use "primary". If user explicitly specifies a calendar, use that. Use the calendar NAME (not id) in the display_text.
+Match the event to the most appropriate calendar (e.g., "Gym" or "Workout" -> fitness calendar, "Wake up" or "Bedtime" -> personal calendar, etc.). If no match, use "primary". If user explicitly specifies a calendar, use that. Use the calendar NAME (not id) in the display_text.
 
 Respond ONLY with a JSON object in this exact format:
 {{
     "summary": "Event title",
     "date": "YYYY-MM-DD",
-    "time": "HH:MM",
-    "duration_minutes": x,
-    "description": "Calendar description field (goes to Google Calendar - put specific details here like \"leg workout\" or \"with Sarah\")",
+    "time": "HH:MM" or null if all-day,
+    "duration_minutes": x or 0/null if all-day,
+    "all_day": true/false,
+    "description": "Brief, natural calendar description (goes to Google Calendar). Keep it simple and direct - like you're writing a quick note to yourself. Examples: \"leg workout\", \"with Sarah\", \"move boxes\". Avoid verbose phrases, and don't make up details that the user didn't provide.",
     "calendar_id": "calendar_id_from_list_or_primary",
     "display_text": "User-facing display text formatted as: \"Event Title\" (Calendar Name) - date/time description. Example: \"Gym\" (Fitness) - tomorrow at 2 PM for 1 hour",
     "needs_clarification": false,
@@ -115,9 +116,9 @@ Respond ONLY with a JSON object in this exact format:
 If needs_clarification is true, provide a helpful question in clarification_question (e.g., "When would you like to schedule this?"). Otherwise, set both to empty/false.
 
 For relative times like "tonight", "tomorrow", "next week", calculate the actual date based on the current date.
-For vague times like "early" (default to 9am), "late" (default to 10pm), "morning" (default to 9am), "afternoon" (default to 2pm), "evening" (default to 6pm), suggest reasonable defaults.
+For vague times like "early", "late", "morning", "afternoon", "evening", suggest reasonable defaults.
 Always use 24-hour format for the time field (HH:MM).
-The display_text should be a complete, natural sentence that describes the full event in a conversational way. Don't use punctuation."""
+The display_text should be a complete, natural sentence that describes the full event in a conversational way. Don't end the sentence with a period."""
 
     user_prompt = user_input
     if context:
@@ -140,7 +141,9 @@ The display_text should be a complete, natural sentence that describes the full 
         # Ensure calendar_id is set (default to primary if not provided)
         if 'calendar_id' not in result or not result['calendar_id']:
             result['calendar_id'] = 'primary'
-        logger.info(f"Parsed event - Summary: '{result.get('summary')}', Date: {result.get('date')}, Time: {result.get('time')}, Duration: {result.get('duration_minutes')} min, Calendar: '{result.get('calendar_id')}', Display: '{result.get('display_text')}', Calendar Description: '{result.get('description')}'")
+        is_all_day = result.get('all_day', False) or result.get('time') is None or result.get('time') == ""
+        time_info = "all-day" if is_all_day else f"Time: {result.get('time')}, Duration: {result.get('duration_minutes')} min"
+        logger.info(f"Parsed event - Summary: '{result.get('summary')}', Date: {result.get('date')}, {time_info}, Calendar: '{result.get('calendar_id')}', Display: '{result.get('display_text')}', Calendar Description: '{result.get('description')}'")
         return result
     except Exception as e:
         logger.error(f"Error parsing event: {str(e)}")
@@ -159,26 +162,36 @@ def refine_time_with_llm(user_feedback: str, previous_suggestion: Dict[str, Any]
     """
     Use ChatGPT to refine the time suggestion based on user feedback.
     """
-    system_prompt = """You are a helpful scheduling assistant. The user gave feedback on an event suggestion.
+    # Build calendar list for the prompt
+    calendar_list_str = "primary (default)"
+    if calendars:
+        calendar_list = [{"name": c["summary"], "id": c["id"]} for c in calendars]
+        calendar_list_str = json.dumps(calendar_list, indent=2)
+    
+    system_prompt = f"""You are a helpful scheduling assistant. The user gave feedback on an event suggestion.
 Parse their feedback and update the time/date accordingly. If they say "later", "earlier", or give a specific time,
-adjust the suggestion appropriately.
+adjust the suggestion appropriately. If they mention a calendar name (e.g., "personal calendar", "fitness calendar"),
+update the calendar_id to match.
+
+Available calendars: {calendar_list_str}
 
 Respond ONLY with a JSON object in this exact format:
-{
+{{
     "summary": "Event title",
     "date": "YYYY-MM-DD",
-    "time": "HH:MM",
-    "duration_minutes": x,
-    "description": "Calendar description field (goes to Google Calendar - preserve from previous suggestion)",
-    "calendar_id": "calendar_id_from_previous_suggestion",
+    "time": "HH:MM" or null if all-day,
+    "duration_minutes": x or 0/null if all-day,
+    "all_day": true/false,
+    "description": "Brief, natural calendar description (goes to Google Calendar). Keep it simple and direct. Preserve from previous suggestion unless user provides new details.",
+    "calendar_id": "calendar_id_from_list_or_previous_suggestion",
     "display_text": "User-facing display text formatted as: \"Event Title\" (Calendar Name) - date/time description. Example: \"Gym\" (Fitness) - tomorrow at 2 PM for 1 hour",
     "needs_clarification": false,
     "clarification_question": ""
-}
+}}
 
 Always use 24-hour format for the time field (HH:MM).
 Since we're refining an existing suggestion, needs_clarification should always be false.
-Preserve the calendar_id from the previous suggestion unless the user explicitly requests a different calendar."""
+If the user explicitly requests a different calendar, update the calendar_id to match the requested calendar's ID from the available calendars list. Otherwise, preserve the calendar_id from the previous suggestion."""
     
     user_prompt = f"""Previous event data:
 {json.dumps(previous_suggestion, indent=2)}
@@ -200,10 +213,26 @@ Update the time/date (or any other specified details) based on this feedback and
         )
         
         result = json.loads(response.choices[0].message.content)
-        # Preserve the summary and calendar_id from previous suggestion
-        result["summary"] = previous_suggestion.get("summary", result.get("summary", "Event"))
-        result["calendar_id"] = previous_suggestion.get("calendar_id", result.get("calendar_id", "primary"))
-        logger.info(f"Refined event - Summary: '{result.get('summary')}', Date: {result.get('date')}, Time: {result.get('time')}, Duration: {result.get('duration_minutes')} min, Calendar: '{result.get('calendar_id')}', Display: '{result.get('display_text')}', Calendar Description: '{result.get('description')}'")
+        # Only preserve summary if GPT didn't provide one
+        # Allow user to change the summary if they want
+        if 'summary' not in result or not result['summary']:
+            result["summary"] = previous_suggestion.get("summary", "Event")
+        
+        # Only preserve calendar_id if GPT didn't provide one or if it's the same
+        # If user requested a calendar change, GPT should have updated it
+        if 'calendar_id' not in result or not result['calendar_id']:
+            result["calendar_id"] = previous_suggestion.get("calendar_id", "primary")
+        
+        # Validate calendar_id exists in available calendars, fallback to previous if not
+        if calendars:
+            calendar_ids = [cal.get("id") for cal in calendars]
+            if result.get("calendar_id") not in calendar_ids:
+                logger.warning(f"Invalid calendar_id '{result.get('calendar_id')}' from GPT, preserving previous: '{previous_suggestion.get('calendar_id')}'")
+                result["calendar_id"] = previous_suggestion.get("calendar_id", "primary")
+        
+        is_all_day = result.get('all_day', False) or result.get('time') is None or result.get('time') == ""
+        time_info = "all-day" if is_all_day else f"Time: {result.get('time')}, Duration: {result.get('duration_minutes')} min"
+        logger.info(f"Refined event - Summary: '{result.get('summary')}', Date: {result.get('date')}, {time_info}, Calendar: '{result.get('calendar_id')}', Display: '{result.get('display_text')}', Calendar Description: '{result.get('description')}'")
         return result
     except Exception as e:
         logger.error(f"Error refining event: {str(e)}")
@@ -218,35 +247,44 @@ def create_calendar_event(service, event_data: Dict[str, Any], timezone: str = "
     """
     Create a calendar event from parsed event data.
     """
-    # Parse date and time
+    # Check if event is all-day
+    is_all_day = event_data.get("all_day", False) or event_data.get("time") is None or event_data.get("time") == ""
     date_str = event_data["date"]
-    time_str = event_data["time"]
-    duration = event_data.get("duration_minutes", 60)
-    
-    # Combine date and time - treat as being in the target timezone
-    datetime_str = f"{date_str}T{time_str}:00"
-    start_dt = datetime.datetime.strptime(datetime_str, "%Y-%m-%dT%H:%M:%S")
-    # Mark the datetime as being in the target timezone (not UTC)
-    start_dt = start_dt.replace(tzinfo=ZoneInfo(timezone))
-    
-    end_dt = start_dt + datetime.timedelta(minutes=duration)
     
     event = {
         "summary": event_data["summary"],
         "description": event_data.get("description", ""),
-        "start": {
-            "dateTime": start_dt.isoformat(),
-            "timeZone": timezone
-        },
-        "end": {
-            "dateTime": end_dt.isoformat(),
-            "timeZone": timezone
-        },
         "reminders": {
             "useDefault": False,
             "overrides": [{"method": "popup", "minutes": 10}]
         }
     }
+    
+    if is_all_day:
+        # All-day events use "date" instead of "dateTime"
+        event["start"] = {"date": date_str}
+        event["end"] = {"date": date_str}
+    else:
+        # Timed events
+        time_str = event_data["time"]
+        duration = event_data.get("duration_minutes", 60)
+        
+        # Combine date and time - treat as being in the target timezone
+        datetime_str = f"{date_str}T{time_str}:00"
+        start_dt = datetime.datetime.strptime(datetime_str, "%Y-%m-%dT%H:%M:%S")
+        # Mark the datetime as being in the target timezone (not UTC)
+        start_dt = start_dt.replace(tzinfo=ZoneInfo(timezone))
+        
+        end_dt = start_dt + datetime.timedelta(minutes=duration)
+        
+        event["start"] = {
+            "dateTime": start_dt.isoformat(),
+            "timeZone": timezone
+        }
+        event["end"] = {
+            "dateTime": end_dt.isoformat(),
+            "timeZone": timezone
+        }
     
     # Get calendar_id from event_data, default to primary
     calendar_id = event_data.get("calendar_id", "primary")
