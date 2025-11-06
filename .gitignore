@@ -1,2 +1,5 @@
 credentials*
 token*
+.env
+venv/
+cal-assistant.log
